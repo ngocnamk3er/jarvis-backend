@@ -30,11 +30,11 @@ def api(monkeypatch):
     async def touch(thread_id, model=None, subagent_model=None):
         seen["touch"] = (model, subagent_model)
 
-    async def resume(thread_id, decision, graph, user_id, model, subagent_model, web_search, file_spaces=None):
+    async def resume(thread_id, decision, graph, user_id, model, subagent_model, web_search, file_spaces=None, permissions=None):
         seen["resume"] = (model, subagent_model)
         yield "data: {}\n\n"
 
-    async def resume_clarify(thread_id, answer, graph, user_id, model, subagent_model, web_search, file_spaces=None):
+    async def resume_clarify(thread_id, answer, graph, user_id, model, subagent_model, web_search, file_spaces=None, permissions=None):
         seen["clarify"] = (model, subagent_model)
         yield "data: {}\n\n"
 

@@ -185,6 +185,24 @@ async def init_db() -> AsyncPostgresSaver:
             f"CREATE INDEX IF NOT EXISTS attachments_thread_idx ON {SCHEMA}.attachments (thread_id)"
         )
 
+    # Who did what that matters for access: role and membership changes, departments made or removed, changes to a
+    # department's documents, and refusals (app/services/audit.py). Append-only; read on the admin page.
+    async with pool.connection() as conn:
+        await conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {SCHEMA}.audit_log (
+                id BIGSERIAL PRIMARY KEY,
+                at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                actor_id TEXT NOT NULL,
+                actor_name TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                details JSONB NOT NULL DEFAULT '{{}}'::jsonb
+            )
+            """
+        )
+        await conn.execute(f"CREATE INDEX IF NOT EXISTS audit_log_at_idx ON {SCHEMA}.audit_log (at DESC)")
+
     return checkpointer
 
 

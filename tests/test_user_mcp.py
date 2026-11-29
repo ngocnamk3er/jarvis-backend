@@ -20,6 +20,7 @@ from app.agents.tool_search import ToolSearchMiddleware
 from app.agents.user_mcp import UserMCPMiddleware, deferred_catalog
 from app.clients import conversation_client
 from app.core.config import settings
+from app.core.rbac import permissions_for
 from app.db import mcp_repository
 from app.services import mcp_service
 from tests.test_skills_deferred_mcp import Scripted, call, web_search
@@ -226,7 +227,8 @@ def agent(script, user_id, conv="conv-a"):
         model=model, tools=[web_search], system_prompt="You are Jarvis.", checkpointer=InMemorySaver(),
         middleware=[UserMCPMiddleware(), ToolSearchMiddleware(frozenset(), extra_catalog=deferred_catalog)],
     )
-    return g, model, {"configurable": {"thread_id": conv, "user_id": user_id}}
+    return g, model, {"configurable": {"thread_id": conv, "user_id": user_id,
+                                       "permissions": sorted(permissions_for(["jarvis-builder"]))}}
 
 
 async def test_a_users_server_is_deferred_loaded_on_request_and_run(world, http_server):

@@ -9,19 +9,26 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, require
 from app.core import spaces
+from app.core.rbac import Perm
 from app.schemas.files import FileNodeOut, FolderCreateBody, NodeDetailOut, NodeUpdateBody
-from app.services import file_service
+from app.services import audit, file_service
 
 router = APIRouter()
 
 
-def _space(user: CurrentUser, space: str | None, write: bool = False) -> spaces.Space:
+async def _space(user: CurrentUser, space: str | None, write: bool = False) -> spaces.Space:
     try:
-        return spaces.resolve(user.sub, user.groups, space, write=write)
+        return await spaces.resolve_for(user, space, write=write)
     except spaces.SpaceError as e:
         raise HTTPException(status_code=e.status, detail=str(e)) from None
+
+
+async def _audit_change(user: CurrentUser, target: spaces.Space, action: str, **details) -> None:
+    """A change to a department's documents goes into the audit log; a change to one's own files does not."""
+    if target.kind == "department":
+        await audit.record(user, f"department.file.{action}", target.name, **details)
 
 
 def content_disposition(filename: str) -> str:
@@ -32,23 +39,23 @@ def content_disposition(filename: str) -> str:
 
 
 @router.get("/spaces")
-async def list_spaces(user: CurrentUser = Depends(get_current_user)):
+async def list_spaces(user: CurrentUser = Depends(require(Perm.FILES))):
     """The spaces this user can open: their own first, then each department they belong to."""
-    return [s.public() for s in spaces.spaces_for(user.sub, user.groups)]
+    return [s.public() for s in await spaces.user_spaces(user)]
 
 
 @router.get("/tree", response_model=list[FileNodeOut])
-async def list_tree(path: str = "/", space: str | None = None, user: CurrentUser = Depends(get_current_user)):
-    return await file_service.list_tree(_space(user, space).owner, path)
+async def list_tree(path: str = "/", space: str | None = None, user: CurrentUser = Depends(require(Perm.FILES))):
+    return await file_service.list_tree((await _space(user, space)).owner, path)
 
 
 async def _find(user: CurrentUser, space: str | None, node_id: str) -> tuple[spaces.Space, dict | None]:
     """The node within `space`; with no space given, within the first readable space that has it — a citation saved
     before spaces existed carries only the file's id."""
     if space:
-        target = _space(user, space)
+        target = await _space(user, space)
         return target, await file_service.get_node(target.owner, node_id)
-    for target in spaces.spaces_for(user.sub, user.groups):
+    for target in await spaces.user_spaces(user):
         node = await file_service.get_node(target.owner, node_id)
         if node is not None:
             return target, node
@@ -56,12 +63,12 @@ async def _find(user: CurrentUser, space: str | None, node_id: str) -> tuple[spa
 
 
 @router.get("/nodes/{node_id}", response_model=NodeDetailOut | None)
-async def get_node(node_id: str, space: str | None = None, user: CurrentUser = Depends(get_current_user)):
+async def get_node(node_id: str, space: str | None = None, user: CurrentUser = Depends(require(Perm.FILES))):
     return (await _find(user, space, node_id))[1]
 
 
 @router.get("/nodes/{node_id}/content")
-async def get_node_content(node_id: str, space: str | None = None, user: CurrentUser = Depends(get_current_user)):
+async def get_node_content(node_id: str, space: str | None = None, user: CurrentUser = Depends(require(Perm.FILES))):
     """Raw bytes for the frontend's preview (image <img>/PDF <iframe> via a
     blob URL) and download (<a download> via the same blob) — see
     file-browser-modal.tsx. inline, not attachment: the frontend decides
@@ -78,8 +85,11 @@ async def get_node_content(node_id: str, space: str | None = None, user: Current
 
 
 @router.post("/folders", response_model=FileNodeOut)
-async def create_folder(body: FolderCreateBody, space: str | None = None, user: CurrentUser = Depends(get_current_user)):
-    return await file_service.create_folder(_space(user, space, write=True).owner, body.parent_path, body.name)
+async def create_folder(body: FolderCreateBody, space: str | None = None, user: CurrentUser = Depends(require(Perm.FILES))):
+    target = await _space(user, space, write=True)
+    node = await file_service.create_folder(target.owner, body.parent_path, body.name)
+    await _audit_change(user, target, "folder", parent=body.parent_path, name=body.name)
+    return node
 
 
 @router.post("/upload", response_model=FileNodeOut)
@@ -87,21 +97,28 @@ async def upload_file(
     parent_path: str = Form("/"),
     file: UploadFile = File(...),
     space: str | None = None,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require(Perm.FILES)),
 ):
-    owner = _space(user, space, write=True).owner
+    target = await _space(user, space, write=True)
     content = await file.read()
-    return await file_service.upload_file(owner, parent_path, file.filename, content, file.content_type)
+    node = await file_service.upload_file(target.owner, parent_path, file.filename, content, file.content_type)
+    await _audit_change(user, target, "upload", parent=parent_path, name=file.filename, size=len(content))
+    return node
 
 
 @router.patch("/nodes/{node_id}", response_model=FileNodeOut)
 async def update_node(
-    node_id: str, body: NodeUpdateBody, space: str | None = None, user: CurrentUser = Depends(get_current_user)
+    node_id: str, body: NodeUpdateBody, space: str | None = None, user: CurrentUser = Depends(require(Perm.FILES))
 ):
-    return await file_service.rename_or_move(_space(user, space, write=True).owner, node_id, body.name, body.parent_path)
+    target = await _space(user, space, write=True)
+    node = await file_service.rename_or_move(target.owner, node_id, body.name, body.parent_path)
+    await _audit_change(user, target, "rename", node=node_id, name=body.name, parent=body.parent_path)
+    return node
 
 
 @router.delete("/nodes/{node_id}")
-async def delete_node(node_id: str, space: str | None = None, user: CurrentUser = Depends(get_current_user)):
-    await file_service.delete_node(_space(user, space, write=True).owner, node_id)
+async def delete_node(node_id: str, space: str | None = None, user: CurrentUser = Depends(require(Perm.FILES))):
+    target = await _space(user, space, write=True)
+    await file_service.delete_node(target.owner, node_id)
+    await _audit_change(user, target, "delete", node=node_id)
     return {"ok": True}

@@ -24,6 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import patch_config
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 
+from app.core import rbac
 from app.core.config import settings
 from app.db import flow_repository
 from app.flows.catalog import tool_specs
@@ -123,9 +124,11 @@ def _user_id() -> str | None:
     try:
         from langgraph.config import get_config
 
-        return get_config().get("configurable", {}).get("user_id")
+        cfg = get_config().get("configurable", {})
     except RuntimeError:
         return None
+    # Flows are a builder's: a user whose role does not allow them is offered none, the ones they built included.
+    return cfg.get("user_id") if rbac.allowed_in_run(cfg, rbac.Perm.FLOWS) else None
 
 
 class UserFlowsMiddleware(AgentMiddleware):

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from app.agents import user_flows
+from app.core.rbac import permissions_for
 from app.db import flow_repository
 from app.flows import catalog, compiler
 from app.flows.runner import run_flow
@@ -78,7 +79,8 @@ async def chat(model, config=None, checkpointer=None):
     # `clock` is there so the agent has a tool node at all, as the real one always does
     agent = create_agent(model=model, tools=[clock], middleware=[user_flows.UserFlowsMiddleware()],
                          checkpointer=checkpointer)
-    cfg = {"configurable": {"user_id": "u1", "thread_id": "t1", "model": "chat-model", **(config or {})}}
+    cfg = {"configurable": {"user_id": "u1", "thread_id": "t1", "model": "chat-model",
+                            "permissions": sorted(permissions_for(["jarvis-builder"])), **(config or {})}}
     out = await agent.ainvoke({"messages": [HumanMessage("go")]}, config=cfg)
     return next(m for m in out["messages"] if isinstance(m, ToolMessage)), out
 

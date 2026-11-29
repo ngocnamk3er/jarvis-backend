@@ -11,9 +11,10 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.api.deps import CurrentUser, get_current_user
-from app.core import spaces
+from app.api.deps import CurrentUser, require
+from app.core import rbac, spaces
 from app.core.config import settings
+from app.core.rbac import Perm
 from app.core.sse import with_heartbeat
 from app.flows.runner import stream_flow
 from app.services import flow_service
@@ -42,51 +43,51 @@ class RunBody(BaseModel):
 
 
 @router.get("")
-async def list_flows(user: CurrentUser = Depends(get_current_user)):
+async def list_flows(user: CurrentUser = Depends(require(Perm.FLOWS))):
     return await flow_service.list_flows(user.sub)
 
 
 @router.get("/catalog")
-async def catalog(user: CurrentUser = Depends(get_current_user)):
+async def catalog(user: CurrentUser = Depends(require(Perm.FLOWS))):
     return flow_service.catalog()
 
 
 @router.post("/validate")
-async def validate(body: ValidateBody, user: CurrentUser = Depends(get_current_user)):
+async def validate(body: ValidateBody, user: CurrentUser = Depends(require(Perm.FLOWS))):
     return flow_service.validate(body.definition)
 
 
 @router.post("", status_code=201)
-async def create_flow(body: FlowBody, user: CurrentUser = Depends(get_current_user)):
+async def create_flow(body: FlowBody, user: CurrentUser = Depends(require(Perm.FLOWS))):
     return await flow_service.create_flow(user.sub, body.name, body.description, body.definition)
 
 
 @router.get("/{flow_id}")
-async def get_flow(flow_id: str, user: CurrentUser = Depends(get_current_user)):
+async def get_flow(flow_id: str, user: CurrentUser = Depends(require(Perm.FLOWS))):
     return await flow_service.get_flow(user.sub, flow_id)
 
 
 @router.put("/{flow_id}")
-async def update_flow(flow_id: str, body: FlowBody, user: CurrentUser = Depends(get_current_user)):
+async def update_flow(flow_id: str, body: FlowBody, user: CurrentUser = Depends(require(Perm.FLOWS))):
     return await flow_service.update_flow(user.sub, flow_id, body.name, body.description, body.definition,
                                           body.enabled)
 
 
 @router.patch("/{flow_id}")
-async def set_enabled(flow_id: str, body: EnabledBody, user: CurrentUser = Depends(get_current_user)):
+async def set_enabled(flow_id: str, body: EnabledBody, user: CurrentUser = Depends(require(Perm.FLOWS))):
     """Switch a flow on or off for chat, without saving it again."""
     return await flow_service.set_enabled(user.sub, flow_id, body.enabled)
 
 
 @router.delete("/{flow_id}", status_code=204)
-async def delete_flow(flow_id: str, user: CurrentUser = Depends(get_current_user)):
+async def delete_flow(flow_id: str, user: CurrentUser = Depends(require(Perm.FLOWS))):
     await flow_service.delete_flow(user.sub, flow_id)
 
 
 @router.post("/{flow_id}/run")
-async def run_flow(flow_id: str, body: RunBody, user: CurrentUser = Depends(get_current_user)):
+async def run_flow(flow_id: str, body: RunBody, user: CurrentUser = Depends(require(Perm.FLOWS))):
     parsed, config = await flow_service.prepare_run(user.sub, flow_id, body.inputs, body.model,
-                                                    spaces.for_agent(user.groups))
+                                                    await spaces.agent_spaces(user), rbac.permissions_of(user))
 
     async def lines():
         async for event in stream_flow(parsed, body.inputs, config):

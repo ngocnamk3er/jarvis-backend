@@ -1,5 +1,18 @@
 from fastapi import APIRouter
-from app.api.v1.endpoints import health, chat, conversations, debug, files, mcp, user_models, flows, sandbox_files
+
+from app.api.v1.endpoints import (
+    admin,
+    chat,
+    conversations,
+    debug,
+    files,
+    flows,
+    health,
+    mcp,
+    me,
+    sandbox_files,
+    user_models,
+)
 
 router = APIRouter()
 
@@ -12,3 +25,5 @@ router.include_router(mcp.router, prefix="/mcp", tags=["mcp"])
 router.include_router(user_models.router, prefix="/user-models", tags=["user-models"])
 router.include_router(flows.router, prefix="/flows", tags=["flows"])
 router.include_router(sandbox_files.router, prefix="/chat/sandbox-files", tags=["sandbox"])
+router.include_router(me.router, prefix="/me", tags=["rbac"])
+router.include_router(admin.router, prefix="/admin", tags=["rbac"])

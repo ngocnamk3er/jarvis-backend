@@ -13,7 +13,7 @@ from app.core.sandbox_coordination import coordination
 from app.core.run_control import run_control
 from app.services.chat_service import chat_service
 from app.db.connection import init_db, close_db, get_store
-from app.clients import conversation_client, file_client
+from app.clients import conversation_client, file_client, keycloak_admin
 from app.agents.async_research import research_runner
 from app.agents.tools import sandbox_manager
 from app.agents.graph import build_graph
@@ -67,6 +67,7 @@ async def lifespan(app: FastAPI):
     await conversation_client.close_client()
     await file_client.close_client()
     await sandbox_manager.close_client()
+    await keycloak_admin.close()
 
 
 app = FastAPI(

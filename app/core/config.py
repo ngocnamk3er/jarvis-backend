@@ -70,6 +70,16 @@ class Settings(BaseSettings):
     # (the client's `groups` mapper, full.path=true).
     DEPARTMENTS_GROUP: str = "/departments"
     DEPARTMENT_EDITORS_GROUP: str = "editors"
+    # Members of a department's managers subgroup also decide who is in that department (app/core/spaces.py).
+    DEPARTMENT_MANAGERS_GROUP: str = "managers"
+
+    # The admin page's way into Keycloak (app/clients/keycloak_admin.py): a confidential client with a service
+    # account, allowed to manage users and groups. URL and realm default to the ones in OIDC_JWKS_URL; with no
+    # secret the admin page says it is not set up and everything else works as before.
+    KEYCLOAK_ADMIN_URL: str = ""
+    KEYCLOAK_REALM: str = ""
+    KEYCLOAK_ADMIN_CLIENT_ID: str = "jarvis-backend-admin"
+    KEYCLOAK_ADMIN_CLIENT_SECRET: str = ""
 
     # kubernetes-sigs/agent-sandbox — backs the bash tool + present_file, one
     # dedicated sandbox pod per conversation. See sandbox_manager.py and

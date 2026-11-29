@@ -124,9 +124,9 @@ def api(monkeypatch):
 async def test_the_spaces_a_user_can_open(api):
     r = await api.get("/files/spaces")
     assert r.json() == [
-        {"id": "personal", "name": "My files", "kind": "personal", "can_edit": True},
-        {"id": "dept:ke-toan", "name": "Kế toán", "kind": "department", "can_edit": True},
-        {"id": "dept:nhan-su", "name": "Nhân sự", "kind": "department", "can_edit": False},
+        {"id": "personal", "name": "My files", "kind": "personal", "can_edit": True, "can_manage": False},
+        {"id": "dept:ke-toan", "name": "Kế toán", "kind": "department", "can_edit": True, "can_manage": False},
+        {"id": "dept:nhan-su", "name": "Nhân sự", "kind": "department", "can_edit": False, "can_manage": False},
     ]
     api.who["groups"] = ()
     assert [s["id"] for s in (await api.get("/files/spaces")).json()] == ["personal"]

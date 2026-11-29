@@ -31,6 +31,7 @@ from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from app.agents.mcp_guard import McpPolicyError, USER_TOOL_PREFIX, check_url
+from app.core import rbac
 from app.core.config import settings
 from app.db import mcp_repository
 
@@ -160,9 +161,11 @@ def _ids() -> tuple[str | None, str | None]:
         from langgraph.config import get_config
 
         cfg = get_config().get("configurable", {})
-        return cfg.get("user_id"), cfg.get("thread_id")
     except RuntimeError:
         return None, None
+    if not rbac.allowed_in_run(cfg, rbac.Perm.MCP):  # their role no longer lets them use their servers
+        return None, None
+    return cfg.get("user_id"), cfg.get("thread_id")
 
 
 async def tools_for_conversation(user_id: str | None, conversation_id: str | None) -> dict[str, BaseTool]:

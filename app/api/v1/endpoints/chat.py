@@ -8,9 +8,10 @@ from k8s_agent_sandbox.exceptions import SandboxRequestError
 
 from app.agents.tools import sandbox_manager
 from app.agents.tools.files import sandbox_name
-from app.api.deps import CurrentUser, get_current_user
+from app.agents import user_models
+from app.api.deps import CurrentUser, get_current_user, require
 from app.clients import conversation_client
-from app.core import observability, spaces
+from app.core import observability, rbac, spaces
 from app.core.config import settings
 from app.core.conversation_lock import Lease, conversation_locks
 from app.core.sse import with_heartbeat
@@ -49,6 +50,17 @@ async def _lock_conversation(thread_id: str) -> Lease:
     return lease
 
 
+def _check_models_allowed(user: CurrentUser, *models: str | None) -> None:
+    """A model the user added themselves is a builder's (models.manage): without that, a run on one is refused."""
+    if any(user_models.is_user_model(m) for m in models) and not rbac.can(user, rbac.Perm.MODELS):
+        raise HTTPException(status_code=403, detail=f"Your role does not allow your own models ({rbac.Perm.MODELS}).")
+
+
+async def _run_access(user: CurrentUser) -> dict:
+    """What the run may reach, from the user's token: the departments' documents and the permissions."""
+    return {"file_spaces": await spaces.agent_spaces(user), "permissions": rbac.permissions_of(user)}
+
+
 def _resume_models(request, conv) -> tuple[str, str | None]:
     """(model, subagent model) a resume should run with.
 
@@ -71,9 +83,11 @@ async def list_models():
 
 @router.post("/stream")
 async def chat_stream(
-    request: ChatRequest, req: Request, user: CurrentUser = Depends(get_current_user)
+    request: ChatRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     await _check_owns_thread(request.thread_id, user)
+    _check_models_allowed(user, request.model, request.subagent_model)
+    access = await _run_access(user)
     graph = req.app.state.graph
     lease = await _lock_conversation(request.thread_id)
     try:
@@ -94,7 +108,7 @@ async def chat_stream(
             request.subagent_model,
             request.web_search,
             request.unattended,
-            file_spaces=spaces.for_agent(user.groups),
+            **access,
         )), settings.SSE_HEARTBEAT_SECONDS),
         media_type="text/event-stream",
     )
@@ -102,10 +116,12 @@ async def chat_stream(
 
 @router.post("/resume")
 async def chat_resume(
-    request: ResumeRequest, req: Request, user: CurrentUser = Depends(get_current_user)
+    request: ResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     conv = await _check_owns_thread(request.thread_id, user)
     model, subagent_model = _resume_models(request, conv)
+    _check_models_allowed(user, model, subagent_model)
+    access = await _run_access(user)
     graph = req.app.state.graph
     lease = await _lock_conversation(request.thread_id)
     try:
@@ -122,7 +138,7 @@ async def chat_resume(
             model,
             subagent_model,
             request.web_search,
-            file_spaces=spaces.for_agent(user.groups),
+            **access,
         )), settings.SSE_HEARTBEAT_SECONDS),
         media_type="text/event-stream",
     )
@@ -236,10 +252,12 @@ async def chat_stop(
 
 @router.post("/resume_clarify")
 async def chat_resume_clarify(
-    request: ClarifyResumeRequest, req: Request, user: CurrentUser = Depends(get_current_user)
+    request: ClarifyResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     conv = await _check_owns_thread(request.thread_id, user)
     model, subagent_model = _resume_models(request, conv)
+    _check_models_allowed(user, model, subagent_model)
+    access = await _run_access(user)
     graph = req.app.state.graph
     lease = await _lock_conversation(request.thread_id)
     try:
@@ -256,7 +274,7 @@ async def chat_resume_clarify(
             model,
             subagent_model,
             request.web_search,
-            file_spaces=spaces.for_agent(user.groups),
+            **access,
         )), settings.SSE_HEARTBEAT_SECONDS),
         media_type="text/event-stream",
     )

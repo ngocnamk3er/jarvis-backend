@@ -14,7 +14,7 @@ from app.flows.compiler import FLOW_NODE_EVENT
 from app.agents.pruning import prune_tool_results
 from app.agents.tools.sandbox_manager import reset as reset_sandbox
 from app.clients import conversation_client
-from app.core import observability
+from app.core import observability, rbac
 from app.core.config import settings
 from app.core.conversation_lock import Lease, conversation_locks
 from app.core.run_control import run_control
@@ -273,6 +273,7 @@ def _make_config(
     unattended: bool = False,
     model_info: dict | None = None,
     file_spaces: list[dict] | None = None,
+    permissions: list[str] | None = None,
 ) -> dict:
     # start_research is research done on the web too — only the tool that
     # begins a task is switched off; checking or cancelling one already
@@ -284,6 +285,8 @@ def _make_config(
         # that as the agent failing the question rather than as the harness
         # having no way to respond.
         disabled = [*disabled, "ask_user"]
+    if permissions is not None and rbac.Perm.RESEARCH not in permissions:
+        disabled = [*disabled, "start_research"]
     return {
         "configurable": {
             "thread_id": thread_id,
@@ -300,6 +303,9 @@ def _make_config(
             # The departments whose documents the workspace tools may read (app/core/spaces.py: for_agent), from the
             # token of the request that started this turn.
             "file_spaces": file_spaces or [],
+            # What the user's roles allow (app/core/rbac.py), for the parts of the agent that depend on it: their MCP
+            # servers and flows are offered only with mcp.manage / flows.manage. None holds a run to the default role.
+            "permissions": permissions,
             # What a model the user added looks like to the rest of the turn (user_models.info): whether it sees
             # images, its context window, and that the server's fallback models must not answer for it. Never its key.
             **(model_info or {}),
@@ -909,6 +915,7 @@ class ChatService:
         web_search: bool = True,
         unattended: bool = False,
         file_spaces: list[dict] | None = None,
+        permissions: list[str] | None = None,
     ):
         try:
             model_info = await user_models.info(user_id, model)
@@ -952,7 +959,7 @@ class ChatService:
                 return
 
         config = _make_config(thread_id, user_id, thinking_effort, model, subagent_model,
-                              web_search, unattended, model_info, file_spaces)
+                              web_search, unattended, model_info, file_spaces, permissions)
         async for chunk in self._run_graph(
             {"messages": [HumanMessage(content=content)]}, config, graph
         ):
@@ -968,6 +975,7 @@ class ChatService:
         subagent_model: str | None = None,
         web_search: bool = True,
         file_spaces: list[dict] | None = None,
+        permissions: list[str] | None = None,
     ):
         """Resume a bash-approval HITL interrupt. HumanInTheLoopMiddleware
         expects a list of one decision dict per pending action_request —
@@ -980,7 +988,8 @@ class ChatService:
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             return
         config = _make_config(thread_id, user_id, model=model, subagent_model=subagent_model, web_search=web_search,
-                              model_info=model_info, file_spaces=file_spaces)
+                              model_info=model_info, file_spaces=file_spaces,
+                              permissions=permissions)
 
         # Count pending action_requests so we send exactly N decisions
         n = 1
@@ -1007,6 +1016,7 @@ class ChatService:
         subagent_model: str | None = None,
         web_search: bool = True,
         file_spaces: list[dict] | None = None,
+        permissions: list[str] | None = None,
     ):
         """Resume an ask_user interrupt. Unlike resume() above, the Command's
         resume value is the raw answer string itself — ask_user's interrupt()
@@ -1019,7 +1029,8 @@ class ChatService:
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             return
         config = _make_config(thread_id, user_id, model=model, subagent_model=subagent_model, web_search=web_search,
-                              model_info=model_info, file_spaces=file_spaces)
+                              model_info=model_info, file_spaces=file_spaces,
+                              permissions=permissions)
         async for chunk in self._run_graph(Command(resume=answer), config, graph):
             yield chunk
 

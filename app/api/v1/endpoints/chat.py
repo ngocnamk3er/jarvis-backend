@@ -1,19 +1,22 @@
 import logging
 import shlex
+import uuid
 from pathlib import PurePosixPath
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from k8s_agent_sandbox.exceptions import SandboxRequestError
+from langchain_core.messages import HumanMessage
 
 from app.agents.tools import sandbox_manager
 from app.agents.tools.files import sandbox_name
 from app.agents import user_models
 from app.api.deps import CurrentUser, get_current_user, require
 from app.clients import conversation_client
-from app.core import observability, rbac, spaces
+from app.core import observability, rbac, run_events, spaces
 from app.core.config import settings
 from app.core.conversation_lock import Lease, conversation_locks
+from app.core.run_events import run_log
 from app.core.sse import with_heartbeat
 from app.db import attachment_repository, feedback_repository
 from app.schemas.chat import (
@@ -28,6 +31,7 @@ from app.schemas.chat import (
 )
 from app.services import sandbox_files
 from app.services.chat_service import chat_service
+from app.services.conversation_service import SUMMARY_PREFIX
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -81,67 +85,179 @@ async def list_models():
     return AVAILABLE_MODELS
 
 
-@router.post("/stream")
-async def chat_stream(
-    request: ChatRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
-):
+# ---- runs ------------------------------------------------------------------------------------------------------------
+#
+# A turn runs in the background (ChatService.start) and writes its events to the run log (app/core/run_events.py); a
+# response only reads that log. So there are two ways to start a turn, which differ only in what they answer:
+#
+#   POST /stream, /resume, /resume_clarify            start it, and stream it in the same response (as they always did)
+#   POST /runs, /runs/resume, /runs/resume_clarify    start it, and answer 202 {thread_id, run_id} at once
+#
+# and one way to watch a turn, whoever started it and however often: GET /stream/{thread_id}. A frontend that uses the
+# second family reads every turn the same way: after sending, after a reload (F5) and after a dropped connection.
+
+
+def _watch(run_id: str, after: int = 0, with_id: bool = True) -> StreamingResponse:
+    """An SSE response that follows a run in the run log, from after its first `after` events to its end."""
+    return StreamingResponse(
+        with_heartbeat(run_log.read(run_id, after, with_id=with_id), settings.SSE_HEARTBEAT_SECONDS),
+        media_type="text/event-stream",
+    )
+
+
+async def _locked(thread_id: str, model: str | None, subagent_model: str | None) -> Lease:
+    """The conversation's lock, once the conversation is marked as used with these models."""
+    lease = await _lock_conversation(thread_id)
+    try:
+        await conversation_client.touch_conversation(thread_id, model, subagent_model)
+    except BaseException:
+        lease.release()
+        raise
+    return lease
+
+
+async def _start_message(request: ChatRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
     await _check_owns_thread(request.thread_id, user)
     _check_models_allowed(user, request.model, request.subagent_model)
     access = await _run_access(user)
     graph = req.app.state.graph
-    lease = await _lock_conversation(request.thread_id)
+    lease = await _locked(request.thread_id, request.model, request.subagent_model)
+    message_id = f"turn-{uuid.uuid4().hex}"
+    turn = {"message_id": message_id, "content": request.content}
+    return await chat_service.start(lease, request.thread_id, chat_service.stream(
+        request.thread_id,
+        request.content,
+        graph,
+        user.sub,
+        request.thinking_effort,
+        request.model,
+        request.subagent_model,
+        request.web_search,
+        request.unattended,
+        **access,
+        message_id=message_id,
+    ), turn=turn)
+
+
+async def _paused_turn(graph, thread_id: str) -> dict | None:
+    """The user message the paused turn started with: the last one in the thread (a resume continues that turn). Read
+    from the checkpoint rather than the previous run, whose log may have lapsed during a long pause."""
     try:
-        await conversation_client.touch_conversation(
-            request.thread_id, request.model, request.subagent_model
-        )
-    except BaseException:
-        lease.release()
-        raise
-    return StreamingResponse(
-        with_heartbeat(chat_service.guarded(lease, chat_service.stream(
-            request.thread_id,
-            request.content,
-            graph,
-            user.sub,
-            request.thinking_effort,
-            request.model,
-            request.subagent_model,
-            request.web_search,
-            request.unattended,
-            **access,
-        )), settings.SSE_HEARTBEAT_SECONDS),
-        media_type="text/event-stream",
-    )
+        state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+    except Exception:  # noqa: BLE001 — without it, the turn is taken from the previous run when it is still logged
+        return None
+    for message in reversed((state.values or {}).get("messages", [])):
+        if isinstance(message, HumanMessage) and not str(message.content).startswith(SUMMARY_PREFIX):
+            return {"message_id": message.id, "content": str(message.content)} if message.id else None
+    return None
+
+
+async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
+    conv = await _check_owns_thread(request.thread_id, user)
+    model, subagent_model = _resume_models(request, conv)
+    _check_models_allowed(user, model, subagent_model)
+    access = await _run_access(user)
+    graph = req.app.state.graph
+    lease = await _locked(request.thread_id, model, subagent_model)
+    turn = await _paused_turn(graph, request.thread_id)
+    return await chat_service.start(lease, request.thread_id, chat_service.resume(
+        request.thread_id,
+        request.decision,
+        graph,
+        user.sub,
+        model,
+        subagent_model,
+        request.web_search,
+        **access,
+    ), turn=turn, resume=True)
+
+
+async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
+    conv = await _check_owns_thread(request.thread_id, user)
+    model, subagent_model = _resume_models(request, conv)
+    _check_models_allowed(user, model, subagent_model)
+    access = await _run_access(user)
+    graph = req.app.state.graph
+    lease = await _locked(request.thread_id, model, subagent_model)
+    turn = await _paused_turn(graph, request.thread_id)
+    return await chat_service.start(lease, request.thread_id, chat_service.resume_clarify(
+        request.thread_id,
+        request.answer,
+        graph,
+        user.sub,
+        model,
+        subagent_model,
+        request.web_search,
+        **access,
+    ), turn=turn, resume=True)
+
+
+def _started(thread_id: str, run_id: str, copied: int) -> dict:
+    """The answer of the POST /runs endpoints. `after` is what to pass to GET /stream/{thread_id}: a resumed run starts
+    with the earlier part of its turn (run_events.continuation), which the client that resumed it already shows."""
+    return {"thread_id": thread_id, "run_id": run_id, "after": run_events.event_id(run_id, copied)}
+
+
+@router.post("/stream")
+async def chat_stream(
+    request: ChatRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
+):
+    """Send a message and stream the turn in this response. The turn goes on if this response is cut; GET
+    /stream/{thread_id} follows it again."""
+    return _watch(*await _start_message(request, req, user), with_id=False)
 
 
 @router.post("/resume")
 async def chat_resume(
     request: ResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
-    conv = await _check_owns_thread(request.thread_id, user)
-    model, subagent_model = _resume_models(request, conv)
-    _check_models_allowed(user, model, subagent_model)
-    access = await _run_access(user)
-    graph = req.app.state.graph
-    lease = await _lock_conversation(request.thread_id)
-    try:
-        await conversation_client.touch_conversation(request.thread_id, model, subagent_model)
-    except BaseException:
-        lease.release()
-        raise
-    return StreamingResponse(
-        with_heartbeat(chat_service.guarded(lease, chat_service.resume(
-            request.thread_id,
-            request.decision,
-            graph,
-            user.sub,
-            model,
-            subagent_model,
-            request.web_search,
-            **access,
-        )), settings.SSE_HEARTBEAT_SECONDS),
-        media_type="text/event-stream",
-    )
+    """Approve or reject the pending bash call(s) and stream the rest of the turn in this response."""
+    return _watch(*await _start_resume(request, req, user), with_id=False)
+
+
+@router.post("/runs", status_code=202)
+async def chat_run(
+    request: ChatRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
+):
+    """Send a message. The turn runs in the background; follow it with GET /stream/{thread_id}."""
+    return _started(request.thread_id, *await _start_message(request, req, user))
+
+
+@router.post("/runs/resume", status_code=202)
+async def chat_run_resume(
+    request: ResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
+):
+    """Approve or reject the pending bash call(s); follow the rest of the turn with GET /stream/{thread_id}."""
+    return _started(request.thread_id, *await _start_resume(request, req, user))
+
+
+@router.post("/runs/resume_clarify", status_code=202)
+async def chat_run_resume_clarify(
+    request: ClarifyResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
+):
+    """Answer the agent's clarifying question; follow the rest of the turn with GET /stream/{thread_id}."""
+    return _started(request.thread_id, *await _start_resume_clarify(request, req, user))
+
+
+@router.get("/stream/{thread_id}")
+async def chat_watch(
+    thread_id: str,
+    after: str | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    user: CurrentUser = Depends(require(rbac.Perm.CHAT)),
+):
+    """Follow the conversation's current (or last) turn: the events it already produced after `after`, then each new
+    one as it comes, until the turn ends with `done`.
+
+    `after` (or the Last-Event-ID header) is the `id:` of the last event the client has; leave it out to get the turn
+    from its start (after a reload). An id from an earlier turn also means "from the start". 204 when the conversation
+    has no turn in the log: none ran here, or the last one ended more than RUN_LOG_TTL_SECONDS ago (its result is in
+    the messages by then). Works on any replica, with REDIS_URL set."""
+    await _check_owns_thread(thread_id, user)
+    run = await run_log.status(thread_id)
+    if run is None:
+        return Response(status_code=204)
+    return _watch(run["run_id"], run_events.position(after or last_event_id, run["run_id"]))
 
 
 @router.get("/attachments/{attachment_id}")
@@ -254,30 +370,8 @@ async def chat_stop(
 async def chat_resume_clarify(
     request: ClarifyResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
-    conv = await _check_owns_thread(request.thread_id, user)
-    model, subagent_model = _resume_models(request, conv)
-    _check_models_allowed(user, model, subagent_model)
-    access = await _run_access(user)
-    graph = req.app.state.graph
-    lease = await _lock_conversation(request.thread_id)
-    try:
-        await conversation_client.touch_conversation(request.thread_id, model, subagent_model)
-    except BaseException:
-        lease.release()
-        raise
-    return StreamingResponse(
-        with_heartbeat(chat_service.guarded(lease, chat_service.resume_clarify(
-            request.thread_id,
-            request.answer,
-            graph,
-            user.sub,
-            model,
-            subagent_model,
-            request.web_search,
-            **access,
-        )), settings.SSE_HEARTBEAT_SECONDS),
-        media_type="text/event-stream",
-    )
+    """Answer the agent's clarifying question and stream the rest of the turn in this response."""
+    return _watch(*await _start_resume_clarify(request, req, user), with_id=False)
 
 
 @router.post("/feedback")

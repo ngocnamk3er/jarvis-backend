@@ -39,6 +39,9 @@ Lịch sử hội thoại **không** nằm trong Redis; nó vẫn ở Postgres. 
 | `jarvis:research:{task}` | Hash | Chủ của tác vụ và trạng thái cuối | 1 ngày |
 | `jarvis:sbx:admit` | String | Khóa xếp chỗ sandbox (một quyết định một lúc) | 20 giây |
 | `jarvis:sbx:reserved`, `jarvis:sbx:inuse` | ZSET | Sandbox đang được đặt chỗ, sandbox đang có lệnh chạy | 30 giây sau lần gia hạn cuối |
+| `jarvis:run:{run_id}` | Stream | Các sự kiện SSE của một lượt chat (xem "F5, mất kết nối" bên dưới); mục cuối có trường `end` | `RUN_LOG_TTL_SECONDS` (600 giây) sau khi lượt chat xong |
+| `jarvis:run:{run_id}:alive` | String | Pod đang chạy lượt chat, pod chủ gia hạn mỗi 10 giây | 30 giây sau lần gia hạn cuối |
+| `jarvis:run:thread:{thread}` | String | Lượt chat mới nhất của cuộc trò chuyện | như `jarvis:run:{run_id}` |
 
 ## 4. Các luồng
 
@@ -60,6 +63,13 @@ Số pod sandbox vẫn đếm từ SandboxClaim trên cluster. Ba thứ cluster 
 2. SIGTERM: uvicorn ngừng nhận kết nối mới và **chờ các luồng đang mở kết thúc**. Lượt chat vẫn chạy bình thường.
 3. Sau đó ứng dụng chờ nốt các lượt không còn trình duyệt và các tác vụ nghiên cứu, tối đa `SHUTDOWN_DRAIN_SECONDS` (600 giây). Trong lúc chờ, lệnh Dừng vẫn tới được pod.
 4. Thoát. Nếu quá `terminationGracePeriodSeconds` (900 giây) thì Kubernetes buộc tắt.
+
+### F5, mất kết nối
+Lượt chat không còn gắn với response đã bắt đầu nó: nó chạy nền (`ChatService.start`) và ghi từng sự kiện vào sổ sự kiện của lượt (`app/core/run_events.py`), response chỉ đọc từ sổ đó.
+1. Trình duyệt F5: response cũ đóng, lượt chat vẫn chạy và vẫn nằm trong `_active_runs`, nên Dừng và chờ khi tắt pod vẫn tới được nó.
+2. Trang mới gọi `GET /conversations/{id}/messages`, thấy `running: true`, rồi gọi `GET /chat/stream/{thread}`: nhận lại các sự kiện đã có từ đầu lượt, rồi từng sự kiện mới khi nó tới.
+3. Mỗi sự kiện có `id: <run_id>:<n>`. Mất kết nối thì gọi lại với `?after=<id cuối>` (hoặc header `Last-Event-ID`) để nhận tiếp từ đó, không lặp.
+4. Sự kiện luôn nằm trong bộ nhớ của pod chạy lượt (đọc ở pod đó không cần Redis) và được chép vào Redis khi có `REDIS_URL`, nên request đọc rơi vào pod nào cũng được. Pod chủ chết thì khóa `alive` hết hạn sau 30 giây và người đọc nhận `error` rồi `done` thay vì chờ mãi.
 
 ### Scale lên
 Pod mới chỉ nhận các request mới. Lượt chạy ở các pod cũ không bị ảnh hưởng.
@@ -101,7 +111,7 @@ Cả backend và conversation-service đều trả `GET /metrics` (định dạn
 
 ## 7. Giới hạn còn lại
 
-- **Pod chết đột ngột thì mất lượt chat đang chạy trên nó**, và trình duyệt không nối lại được sau khi mất kết nối. Đây là giới hạn của việc không có hàng đợi.
+- **Pod chết đột ngột thì mất lượt chat đang chạy trên nó** (người đang xem được báo lỗi). Đây là giới hạn của việc không có hàng đợi. F5 hay mất kết nối thì không còn mất gì: trình duyệt nối lại được (mục 4).
 - Khi hai pod cùng bắt đầu một tác vụ nghiên cứu đúng một lúc, tổng có thể vượt trần 1 tác vụ.
 - Khóa xếp chỗ sandbox hết hạn sau 20 giây và không tự gia hạn: một quyết định chậm hơn thế có thể để pod khác chen vào.
 - Chặn tải (503) vẫn tính theo từng pod.
@@ -109,4 +119,4 @@ Cả backend và conversation-service đều trả `GET /metrics` (định dạn
 
 ## 8. Phương án nặng hơn, đã cân nhắc và không làm
 
-Tách pod web và pod worker, đưa lượt chat vào hàng đợi Redis Streams và đẩy từng mẩu chữ qua Redis. Cách này giữ được lượt chat khi pod chết và cho trình duyệt nối lại, nhưng phức tạp hơn nhiều (thêm hàng đợi, luồng sự kiện, chính sách chạy lại, Redis phải lớn hơn và bền hơn) và nằm ngoài yêu cầu scale. Đã từng viết một bản chạy được rồi gỡ bỏ ngày 2026-11-24. Chỉ cân nhắc lại nếu cần chịu được pod chết đột ngột hoặc cần trình duyệt nối lại.
+Tách pod web và pod worker, đưa lượt chat vào hàng đợi Redis Streams và đẩy từng mẩu chữ qua Redis. Cách này giữ được lượt chat khi pod chết và cho trình duyệt nối lại, nhưng phức tạp hơn nhiều (thêm hàng đợi, luồng sự kiện, chính sách chạy lại, Redis phải lớn hơn và bền hơn) và nằm ngoài yêu cầu scale. Đã từng viết một bản chạy được rồi gỡ bỏ ngày 2026-11-24. Chỉ cân nhắc lại nếu cần chịu được pod chết đột ngột. Phần "trình duyệt nối lại" đã làm riêng, nhẹ hơn: chỉ sổ sự kiện, không tách pod và không có hàng đợi (mục 4, "F5, mất kết nối").

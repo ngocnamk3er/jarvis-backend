@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     # A chat stream sends an SSE comment after this many silent seconds, so that no proxy on the way (ingress nginx 300 s,
     # Kong 60 s by default) closes it mid-turn. 0 turns it off. See app/core/sse.py.
     SSE_HEARTBEAT_SECONDS: float = 15.0
+    # Every chat run's events are kept (app/core/run_events.py) so that a browser can watch a run again after a reload
+    # or a dropped connection: for this long after the run ends, and at most this many events per run.
+    RUN_LOG_TTL_SECONDS: int = 600
+    RUN_LOG_MAX_EVENTS: int = 50_000
 
     # Flows users build from nodes and run (app/flows/). A run is stopped after FLOW_RUN_TIMEOUT_SECONDS.
     FLOWS_ENABLED: bool = True

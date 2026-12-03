@@ -132,7 +132,11 @@ def backend_classifier(api_prefix: str) -> Callable[[Scope], str | None]:
     """Which class a jarvis-backend request is in. `None` is never refused: the probes (a refused probe makes
     Kubernetes restart the pod, which cuts every run in flight) and /chat/stop (the one request that lets the load go
     away)."""
-    chat_runs = {f"{api_prefix}/chat/{p}" for p in ("stream", "resume", "resume_clarify")}
+    chat_runs = {f"{api_prefix}/chat/{p}" for p in (
+        "stream", "resume", "resume_clarify", "runs", "runs/resume", "runs/resume_clarify")}
+    # Watching a turn (GET /chat/stream/{thread_id}) holds its response open for as long as the turn runs, like the
+    # POST that streams it.
+    chat_watch = f"{api_prefix}/chat/stream/"
     # A flow's test run streams for as long as the flow runs, like a chat turn: counted with them, so it does not hold
     # one of the slots meant for quick requests.
     flow_run = re.compile(re.escape(f"{api_prefix}/flows/") + r"[^/]+/run")
@@ -143,6 +147,8 @@ def backend_classifier(api_prefix: str) -> Callable[[Scope], str | None]:
         if path in never or path.startswith(f"{api_prefix}/health"):
             return None
         if scope["method"] == "POST" and (path in chat_runs or flow_run.fullmatch(path)):
+            return "chat"
+        if scope["method"] == "GET" and path.startswith(chat_watch):
             return "chat"
         return "default"
 

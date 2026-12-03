@@ -119,6 +119,7 @@ class Lease:
         self._heartbeat: asyncio.Task | None = None
         self._until: list[asyncio.Future] = []
         self._finishing = False
+        self._finished: asyncio.Future | None = None
 
     def start_heartbeat(self) -> None:
         """Keep the lease alive. Not started at acquire time: a response that is never iterated (the client left
@@ -155,7 +156,12 @@ class Lease:
         if self._finishing:
             return
         self._finishing = True
-        asyncio.ensure_future(self._finish())
+        self._finished = asyncio.ensure_future(self._finish())
+
+    async def wait_released(self) -> None:
+        """Wait until the lock that `release()` gives back is free (returns at once if release() was not called)."""
+        if self._finished is not None:
+            await asyncio.shield(self._finished)
 
     async def _finish(self) -> None:
         pending = [t for t in self._until if not t.done()]

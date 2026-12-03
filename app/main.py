@@ -11,6 +11,7 @@ from app.api.v1.router import router as api_v1_router
 from app.core.conversation_lock import conversation_locks
 from app.core.sandbox_coordination import coordination
 from app.core.run_control import run_control
+from app.core.run_events import run_log
 from app.services.chat_service import chat_service
 from app.db.connection import init_db, close_db, get_store
 from app.clients import conversation_client, file_client, keycloak_admin
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
     await research_runner.shutdown()
     observability.shutdown_tracing()
     await close_db()
+    await run_log.close()
     await conversation_locks.close()
     await coordination.close()
     await conversation_client.close_client()

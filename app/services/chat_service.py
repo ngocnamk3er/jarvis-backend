@@ -579,8 +579,7 @@ class ChatService:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(wait_released(), _RELEASE_WAIT_S)
             try:
-                await run_log.append(run_id, DONE)
-                await run_log.finish(run_id)
+                await run_log.finish(run_id, last=DONE)
             except Exception:  # noqa: BLE001
                 logger.warning("could not close the run log of %s", run_id, exc_info=True)
 

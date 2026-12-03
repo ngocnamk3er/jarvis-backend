@@ -284,9 +284,16 @@ class RunLog:
                 run.mirror = False
                 self._warn("the run log")
 
-    async def finish(self, run_id: str) -> None:
-        """The run has ended (after its last event). Its events stay readable for RUN_LOG_TTL_SECONDS."""
+    async def finish(self, run_id: str, last: str | None = None) -> None:
+        """The run has ended, with `last` as its final event if given. Its events stay readable for
+        RUN_LOG_TTL_SECONDS.
+
+        `last` is added in the same step that marks the run ended, here and in Redis: a reader that has seen it (the
+        `done` a client waits for) never finds the run still listed as running, so a page reloaded at that moment does
+        not start following a turn that is over."""
         run = self._runs[run_id]
+        if last is not None:
+            run.events.append(last)
         run.done, run.ended_at = True, time.monotonic()
         async with run.changed:
             run.changed.notify_all()
@@ -295,7 +302,9 @@ class RunLog:
         if run.mirror:
             try:
                 ttl = settings.RUN_LOG_TTL_SECONDS
-                async with self._r.pipeline(transaction=False) as p:
+                async with self._r.pipeline(transaction=True) as p:
+                    if last is not None:
+                        p.xadd(events_key(run_id), {"d": last}, id=f"{run.count}-0")
                     p.xadd(events_key(run_id), {"end": "1"}, id=f"{run.count + 1}-0")
                     p.delete(alive_key(run_id))
                     p.expire(events_key(run_id), ttl)

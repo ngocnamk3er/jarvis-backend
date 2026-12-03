@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from k8s_agent_sandbox.exceptions import SandboxRequestError
+from langchain_core.messages import HumanMessage
 
 from app.agents.tools import sandbox_manager
 from app.agents.tools.files import sandbox_name
@@ -30,6 +31,7 @@ from app.schemas.chat import (
 )
 from app.services import sandbox_files
 from app.services.chat_service import chat_service
+from app.services.conversation_service import SUMMARY_PREFIX
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -137,6 +139,19 @@ async def _start_message(request: ChatRequest, req: Request, user: CurrentUser) 
     ), turn=turn)
 
 
+async def _paused_turn(graph, thread_id: str) -> dict | None:
+    """The user message the paused turn started with: the last one in the thread (a resume continues that turn). Read
+    from the checkpoint rather than the previous run, whose log may have lapsed during a long pause."""
+    try:
+        state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+    except Exception:  # noqa: BLE001 — without it, the turn is taken from the previous run when it is still logged
+        return None
+    for message in reversed((state.values or {}).get("messages", [])):
+        if isinstance(message, HumanMessage) and not str(message.content).startswith(SUMMARY_PREFIX):
+            return {"message_id": message.id, "content": str(message.content)} if message.id else None
+    return None
+
+
 async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
     conv = await _check_owns_thread(request.thread_id, user)
     model, subagent_model = _resume_models(request, conv)
@@ -144,6 +159,7 @@ async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser)
     access = await _run_access(user)
     graph = req.app.state.graph
     lease = await _locked(request.thread_id, model, subagent_model)
+    turn = await _paused_turn(graph, request.thread_id)
     return await chat_service.start(lease, request.thread_id, chat_service.resume(
         request.thread_id,
         request.decision,
@@ -153,7 +169,7 @@ async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser)
         subagent_model,
         request.web_search,
         **access,
-    ), resume=True)
+    ), turn=turn, resume=True)
 
 
 async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
@@ -163,6 +179,7 @@ async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, use
     access = await _run_access(user)
     graph = req.app.state.graph
     lease = await _locked(request.thread_id, model, subagent_model)
+    turn = await _paused_turn(graph, request.thread_id)
     return await chat_service.start(lease, request.thread_id, chat_service.resume_clarify(
         request.thread_id,
         request.answer,
@@ -172,7 +189,7 @@ async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, use
         subagent_model,
         request.web_search,
         **access,
-    ), resume=True)
+    ), turn=turn, resume=True)
 
 
 def _started(thread_id: str, run_id: str, copied: int) -> dict:

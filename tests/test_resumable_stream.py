@@ -213,6 +213,16 @@ async def test_done_comes_once_the_conversation_is_free_again(log, monkeypatch):
     assert await locks.acquire("t1") is not None      # the next message is not refused with 409
 
 
+async def test_a_reader_that_saw_done_never_finds_the_run_still_running(log):
+    async def turn():
+        yield 'data: {"type": "done"}\n\n'
+
+    run_id, _ = await cs.ChatService().start(Lease(), "t1", turn())
+    async for frame in log.read(run_id):
+        if data(frame)["type"] == "done":
+            assert (await log.status("t1"))["running"] is False   # a reload at this moment does not follow it again
+
+
 async def test_a_run_that_fails_still_ends_with_done(log):
     async def turn():
         yield 'data: {"type": "token", "content": "x"}\n\n'
@@ -352,6 +362,18 @@ async def test_a_resume_is_read_from_where_the_tab_that_sent_it_is(api):
     assert [data(f + "\n\n").get("content") for f in live.split("\n\n") if f] == ["ok", None]
     reload = (await api.get("/chat/stream/t1")).text                  # a reload replays the whole turn
     assert [data(f + "\n\n")["type"] for f in reload.split("\n\n") if f] == ["token", "token", "resumed", "token", "done"]
+
+
+async def test_a_resume_after_the_log_lapsed_still_knows_its_turn(api, log):
+    paused = [HumanMessage(content="run ls", id="turn-9"), AIMessage(content="", id="m2")]
+
+    async def aget_state(config):
+        return SimpleNamespace(values={"messages": paused})
+
+    api._transport.app.state.graph = SimpleNamespace(aget_state=aget_state)
+    r = await api.post("/chat/runs/resume", json={"thread_id": "t1", "decision": "approve"})
+    assert r.json()["after"].endswith(":0")                                  # nothing logged to copy
+    assert (await log.status("t1"))["turn"] == {"message_id": "turn-9", "content": "run ls"}
 
 
 async def test_the_old_resume_endpoint_streams_only_the_new_part(api):

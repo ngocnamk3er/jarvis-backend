@@ -336,15 +336,23 @@ async def get_messages(graph, conversation_id: str, user_id: str) -> dict:
     subagent_traces = await conversation_client.get_subagent_traces(conversation_id)
     message_traces = await conversation_client.get_message_traces(conversation_id)
     feedback_by_trace = await feedback_repository.get_feedback_bulk(list(message_traces.values()))
-    # A turn still running (in any replica) is not an interrupted one: the page should follow it with GET
-    # /chat/stream/{thread_id} instead of showing it as cut off. `is_pending` stays what it was, for clients that do not
-    # know `running` yet.
+    # A turn still running (in any replica) is not an interrupted one: the page follows it with GET
+    # /chat/stream/{thread_id}, which replays it from its first event (app/core/run_events.py). So the history stops
+    # before that turn, and `turn` is its user message, to show above the replayed answer. `is_pending` stays what it
+    # was, for clients that do not know `running` yet.
     run = await run_log.status(conversation_id)
+    running = bool(run and run["running"])
+    turn = run.get("turn") if running else None
+    if turn:
+        cut = next((i for i, m in enumerate(messages) if m.id == turn["message_id"]), None)
+        if cut is not None:
+            messages = messages[:cut]
     return {
         "messages": serialize_messages(messages, subagent_traces, message_traces, feedback_by_trace),
         "is_pending": bool(state.next),
-        "running": bool(run and run["running"]),
-        "run_id": run["run_id"] if run and run["running"] else None,
+        "running": running,
+        "run_id": run["run_id"] if running else None,
+        "turn": {"role": "user", "parts": [{"type": "text", "content": turn["content"]}]} if turn else None,
     }
 
 

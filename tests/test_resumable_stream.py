@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
-from langchain_core.messages import AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
 from app.api.deps import get_current_user
 from app.core import run_events
@@ -59,7 +59,7 @@ def log(monkeypatch):
 
 
 async def test_a_reader_gets_what_was_written_then_what_comes_next(log):
-    run_id = await log.open("t1")
+    run_id, _ = await log.open("t1")
     await log.append(run_id, '{"type": "token", "content": "Hel"}')
     reader = log.read(run_id)
     first = await take(reader, 1)
@@ -78,7 +78,7 @@ async def test_a_reader_gets_what_was_written_then_what_comes_next(log):
 
 
 async def test_a_reader_picks_up_after_the_last_id_it_saw(log):
-    run_id = await log.open("t1")
+    run_id, _ = await log.open("t1")
     for word in ("a", "b", "c"):
         await log.append(run_id, json.dumps({"type": "token", "content": word}))
     await log.finish(run_id)
@@ -94,7 +94,7 @@ def test_an_id_of_another_run_or_none_means_from_the_start():
 
 
 async def test_the_streaming_endpoints_keep_their_old_frames(log):
-    run_id = await log.open("t1")
+    run_id, _ = await log.open("t1")
     await log.append(run_id, run_events.DONE)
     await log.finish(run_id)
     frames = [f async for f in log.read(run_id, with_id=False)]
@@ -103,15 +103,46 @@ async def test_the_streaming_endpoints_keep_their_old_frames(log):
 
 async def test_status_says_whether_the_newest_run_still_goes(log):
     assert await log.status("t1") is None
-    run_id = await log.open("t1")
-    assert await log.status("t1") == {"run_id": run_id, "running": True}
+    turn = {"message_id": "turn-1", "content": "hi"}
+    run_id, _ = await log.open("t1", turn=turn)
+    assert await log.status("t1") == {"run_id": run_id, "running": True, "turn": turn}
     await log.finish(run_id)
-    assert await log.status("t1") == {"run_id": run_id, "running": False}
+    assert await log.status("t1") == {"run_id": run_id, "running": False, "turn": turn}
+
+
+# ---- a turn over several runs (bash approval, clarifying question) -------------------------------------------------
+
+
+def test_a_resumed_run_starts_with_the_turn_so_far():
+    events = ['{"type": "token", "content": "Let me check"}', '{"type": "tool_start", "name": "bash"}',
+              '{"type": "hitl_request", "actions": []}', run_events.DONE]
+    assert run_events.continuation(events) == [*events[:2], run_events.RESUMED]
+    assert run_events.continuation([]) == []
+
+
+async def test_resuming_copies_the_paused_run_and_says_where_the_new_one_takes_over(log):
+    turn = {"message_id": "turn-1", "content": "list my files"}
+    first, _ = await log.open("t1", turn=turn)
+    for payload in ('{"type": "token", "content": "Let me check"}', '{"type": "hitl_request", "actions": []}',
+                    run_events.DONE):
+        await log.append(first, payload)
+    await log.finish(first)
+
+    second, copied = await log.open("t1", resume=True)
+    assert copied == 2                                   # the words before the pause, and `resumed`
+    assert (await log.status("t1"))["turn"] == turn      # still the same turn
+    await log.append(second, '{"type": "token", "content": "Done."}')
+    await log.append(second, run_events.DONE)
+    await log.finish(second)
+    replay = [data(f) async for f in log.read(second)]
+    assert [e.get("content", e["type"]) for e in replay] == ["Let me check", "resumed", "Done.", "done"]
+    live = [data(f) async for f in log.read(second, copied)]   # the tab that approved already shows the first part
+    assert [e.get("content", e["type"]) for e in live] == ["Done.", "done"]
 
 
 async def test_a_long_run_keeps_its_newest_events(log, monkeypatch):
     monkeypatch.setattr(settings, "RUN_LOG_MAX_EVENTS", 3)
-    run_id = await log.open("t1")
+    run_id, _ = await log.open("t1")
     for i in range(5):
         await log.append(run_id, json.dumps({"type": "token", "content": str(i)}))
     await log.finish(run_id)
@@ -148,7 +179,7 @@ async def test_a_run_goes_to_its_end_after_its_reader_leaves(log):
         yield 'data: {"type": "done"}\n\n'
 
     service = cs.ChatService()
-    run_id = await service.start(Lease(), "t1", turn())
+    run_id, _ = await service.start(Lease(), "t1", turn())
     browser = log.read(run_id)
     assert data((await take(browser, 1))[0])["content"] == "one"
     await browser.aclose()  # F5
@@ -176,7 +207,7 @@ async def test_done_comes_once_the_conversation_is_free_again(log, monkeypatch):
     async def turn():
         yield 'data: {"type": "done"}\n\n'
 
-    run_id = await cs.ChatService().start(lease, "t1", turn())
+    run_id, _ = await cs.ChatService().start(lease, "t1", turn())
     frames = [f async for f in log.read(run_id)]
     assert data(frames[-1]) == {"type": "done"}
     assert await locks.acquire("t1") is not None      # the next message is not refused with 409
@@ -187,7 +218,7 @@ async def test_a_run_that_fails_still_ends_with_done(log):
         yield 'data: {"type": "token", "content": "x"}\n\n'
         raise RuntimeError("boom")
 
-    run_id = await cs.ChatService().start(Lease(), "t1", turn())
+    run_id, _ = await cs.ChatService().start(Lease(), "t1", turn())
     frames = [f async for f in log.read(run_id)]
     assert [data(f)["type"] for f in frames] == ["token", "error", "done"]
 
@@ -218,7 +249,7 @@ async def test_stop_still_reaches_a_run_after_a_reload(log, monkeypatch):
 
     monkeypatch.setattr(cs, "reset_sandbox", no_reset)
     service, graph = cs.ChatService(), FakeGraph()
-    run_id = await service.start(Lease(), "t1", service._run_graph({"messages": []}, {"configurable": {"thread_id": "t1"}}, graph))
+    run_id, _ = await service.start(Lease(), "t1", service._run_graph({"messages": []}, {"configurable": {"thread_id": "t1"}}, graph))
     browser = log.read(run_id)
     await asyncio.wait_for(graph.streamed.wait(), 2)
     await take(browser, 2)          # trace_id, the first words
@@ -262,23 +293,32 @@ def api(monkeypatch, log):
 
     gate = asyncio.Event()
 
+    seen = {}
+
     async def stream(thread_id, content, *args, **kw):
+        seen["message_id"] = kw.get("message_id")
         yield f'data: {json.dumps({"type": "token", "content": content})}\n\n'
         await gate.wait()
         yield 'data: {"type": "token", "content": "!"}\n\n'
+        yield 'data: {"type": "hitl_request", "actions": []}\n\n'
+        yield 'data: {"type": "done"}\n\n'
+
+    async def resume(thread_id, decision, *args, **kw):
+        yield 'data: {"type": "token", "content": "ok"}\n\n'
         yield 'data: {"type": "done"}\n\n'
 
     monkeypatch.setattr(chat_endpoint, "_check_owns_thread", owns)
     monkeypatch.setattr(chat_endpoint, "_lock_conversation", lock)
     monkeypatch.setattr(chat_endpoint.conversation_client, "touch_conversation", touch)
     monkeypatch.setattr(chat_endpoint.chat_service, "stream", stream)
+    monkeypatch.setattr(chat_endpoint.chat_service, "resume", resume)
     monkeypatch.setattr(chat_endpoint, "run_log", log)
     app = FastAPI()
     app.state.graph = object()
     app.include_router(chat_endpoint.router, prefix="/chat")
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(sub="u1", groups=(), roles=("jarvis-user",))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
-    client.gate = gate
+    client.gate, client.seen = gate, seen
     return client
 
 
@@ -287,16 +327,38 @@ async def test_start_then_watch(api):
     r = await api.post("/chat/runs", json={"thread_id": "t1", "content": "hi"})
     assert r.status_code == 202 and r.json()["thread_id"] == "t1"
     run_id = r.json()["run_id"]
+    assert r.json()["after"] == f"{run_id}:0"
     api.gate.set()
     r = await api.get("/chat/stream/t1")
+    assert api.seen["message_id"].startswith("turn-")    # the user's message gets the turn's id
     frames = [f + "\n\n" for f in r.text.split("\n\n") if f]
-    assert [data(f).get("content") for f in frames] == ["hi", "!", None]
-    assert ids(frames) == [f"{run_id}:1", f"{run_id}:2", f"{run_id}:3"]
+    assert [data(f)["type"] for f in frames] == ["token", "token", "hitl_request", "done"]
+    assert ids(frames) == [f"{run_id}:{n}" for n in (1, 2, 3, 4)]
 
-    r = await api.get("/chat/stream/t1", params={"after": f"{run_id}:2"})
+    r = await api.get("/chat/stream/t1", params={"after": f"{run_id}:3"})
     assert [data(f + "\n\n") for f in r.text.split("\n\n") if f] == [{"type": "done"}]
-    r = await api.get("/chat/stream/t1", headers={"Last-Event-ID": f"{run_id}:1"})
+    r = await api.get("/chat/stream/t1", headers={"Last-Event-ID": f"{run_id}:2"})
     assert len([f for f in r.text.split("\n\n") if f]) == 2
+
+
+async def test_a_resume_is_read_from_where_the_tab_that_sent_it_is(api):
+    api.gate.set()
+    await api.post("/chat/stream", json={"thread_id": "t1", "content": "hi"})
+    r = await api.post("/chat/runs/resume", json={"thread_id": "t1", "decision": "approve"})
+    assert r.status_code == 202
+    run_id, after = r.json()["run_id"], r.json()["after"]
+    assert after == f"{run_id}:3"                                     # "hi", "!", resumed
+    live = (await api.get("/chat/stream/t1", params={"after": after})).text
+    assert [data(f + "\n\n").get("content") for f in live.split("\n\n") if f] == ["ok", None]
+    reload = (await api.get("/chat/stream/t1")).text                  # a reload replays the whole turn
+    assert [data(f + "\n\n")["type"] for f in reload.split("\n\n") if f] == ["token", "token", "resumed", "token", "done"]
+
+
+async def test_the_old_resume_endpoint_streams_only_the_new_part(api):
+    api.gate.set()
+    await api.post("/chat/stream", json={"thread_id": "t1", "content": "hi"})
+    r = await api.post("/chat/resume", json={"thread_id": "t1", "decision": "approve"})
+    assert r.text == 'data: {"type": "token", "content": "ok"}\n\ndata: {"type": "done"}\n\n'
 
 
 async def test_the_old_endpoint_still_streams_the_turn(api):
@@ -305,6 +367,7 @@ async def test_the_old_endpoint_still_streams_the_turn(api):
     assert r.status_code == 200
     assert r.text == ('data: {"type": "token", "content": "hi"}\n\n'
                       'data: {"type": "token", "content": "!"}\n\n'
+                      'data: {"type": "hitl_request", "actions": []}\n\n'
                       'data: {"type": "done"}\n\n')
 
 
@@ -317,7 +380,10 @@ async def test_the_page_after_a_reload_knows_the_turn_is_running(monkeypatch, lo
     async def empty(*a, **k):
         return {}
 
-    graph = SimpleNamespace(aget_state=lambda config: asyncio.sleep(0, SimpleNamespace(values={}, next=("model",))))
+    history = [HumanMessage(content="first", id="m1"), AIMessage(content="answer", id="m2"),
+               HumanMessage(content="second", id="turn-2"), AIMessage(content="half of it", id="m4")]
+    graph = SimpleNamespace(
+        aget_state=lambda config: asyncio.sleep(0, SimpleNamespace(values={"messages": history}, next=("model",))))
     monkeypatch.setattr(conversation_service, "_get_owned_conversation", owned)
     monkeypatch.setattr(conversation_service.conversation_client, "get_subagent_traces", empty)
     monkeypatch.setattr(conversation_service.conversation_client, "get_message_traces", empty)
@@ -325,10 +391,15 @@ async def test_the_page_after_a_reload_knows_the_turn_is_running(monkeypatch, lo
     monkeypatch.setattr(conversation_service, "run_log", log)
 
     out = await conversation_service.get_messages(graph, "t1", "u1")
-    assert out["running"] is False and out["run_id"] is None
-    run_id = await log.open("t1")
+    assert out["running"] is False and out["run_id"] is None and out["turn"] is None
+    assert len(out["messages"]) == 4
+
+    run_id, _ = await log.open("t1", turn={"message_id": "turn-2", "content": "second"})
     out = await conversation_service.get_messages(graph, "t1", "u1")
     assert out["running"] is True and out["run_id"] == run_id and out["is_pending"] is True
+    # the history stops before the running turn, whose answer the page replays from the run's events
+    assert [m["parts"][0]["content"] for m in out["messages"]] == ["first", "answer"]
+    assert out["turn"] == {"role": "user", "parts": [{"type": "text", "content": "second"}]}
 
 
 def test_watching_counts_with_the_chat_streams():
@@ -356,9 +427,9 @@ async def redis_logs(monkeypatch):
 @needs_redis
 async def test_another_replica_follows_the_run(redis_logs):
     a, b = redis_logs
-    run_id = await a.open("t-x")
+    run_id, _ = await a.open("t-x")
     await a.append(run_id, '{"type": "token", "content": "one"}')
-    assert await b.status("t-x") == {"run_id": run_id, "running": True}
+    assert await b.status("t-x") == {"run_id": run_id, "running": True, "turn": None}
 
     reader = b.read(run_id)
     first = await take(reader, 1)
@@ -373,22 +444,40 @@ async def test_another_replica_follows_the_run(redis_logs):
     await a.finish(run_id)
     frames = await asyncio.wait_for(pending, 3)
     assert [data(f).get("content") for f in frames] == ["two", None]
-    assert await b.status("t-x") == {"run_id": run_id, "running": False}
+    assert await b.status("t-x") == {"run_id": run_id, "running": False, "turn": None}
 
     again = [f async for f in b.read(run_id, 1)]   # reconnect after the first event
     assert ids(again) == [f"{run_id}:2", f"{run_id}:3"]
 
 
 @needs_redis
+async def test_a_resume_on_another_replica_continues_the_turn(redis_logs):
+    a, b = redis_logs
+    turn = {"message_id": "turn-r", "content": "run ls"}
+    first, _ = await a.open("t-resume", turn=turn)
+    for payload in ('{"type": "token", "content": "Running"}', '{"type": "hitl_request", "actions": []}',
+                    run_events.DONE):
+        await a.append(first, payload)
+    await a.finish(first)
+
+    second, copied = await b.open("t-resume", resume=True)      # the approval lands on the other replica
+    assert copied == 2 and (await a.status("t-resume"))["turn"] == turn
+    await b.append(second, run_events.DONE)
+    await b.finish(second)
+    replay = [data(f) async for f in a.read(second)]
+    assert [e.get("content", e["type"]) for e in replay] == ["Running", "resumed", "done"]
+
+
+@needs_redis
 async def test_a_reader_is_told_when_the_replica_running_the_turn_dies(redis_logs):
     a, b = redis_logs
-    run_id = await a.open("t-dead")
+    run_id, _ = await a.open("t-dead")
     await a.append(run_id, '{"type": "token", "content": "one"}')
     a._runs[run_id].beat.cancel()                       # the pod is gone: nobody renews, nobody ends the run
     await a._r.delete(run_events.alive_key(run_id))     # what ALIVE_TTL_S does after it
     frames = await asyncio.wait_for(asyncio.ensure_future(_all(b.read(run_id))), 3)
     assert [data(f)["type"] for f in frames] == ["token", "error", "done"]
-    assert await b.status("t-dead") == {"run_id": run_id, "running": False}
+    assert await b.status("t-dead") == {"run_id": run_id, "running": False, "turn": None}
 
 
 async def _all(gen):

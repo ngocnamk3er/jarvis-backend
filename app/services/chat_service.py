@@ -541,19 +541,25 @@ class ChatService:
         finally:
             lease.release()
 
-    async def start(self, lease: Lease, thread_id: str, stream) -> str:
+    async def start(
+        self, lease: Lease, thread_id: str, stream, turn: dict | None = None, resume: bool = False
+    ) -> tuple[str, int]:
         """Run `stream` (one of stream/resume/resume_clarify) to its end in the background, holding the lease, and keep
-        every event it yields in the run log (app/core/run_events.py). Returns the run's id.
+        every event it yields in the run log (app/core/run_events.py).
+
+        `turn` is the user message a new turn starts with; `resume` continues the turn of the previous run (see
+        run_log.open). Returns (run id, how many of the run's first events are the earlier part of its turn, which the
+        client that resumed it already shows).
 
         Nothing about the run depends on a browser watching it: a response only reads the log (run_log.read), so a
         reload, a closed tab or a dropped connection ends that response and nothing else. The run stays in
         `_active_runs` until it is done, so Stop and the shutdown drain still reach it, and the end of the turn (trace,
         context size, checkpoint pruning) happens whether or not anyone is still reading."""
-        run_id = await run_log.open(thread_id)
+        run_id, copied = await run_log.open(thread_id, turn=turn, resume=resume)
         task = asyncio.ensure_future(self._pump(lease, run_id, stream))
         self._pumps[run_id] = task
         task.add_done_callback(lambda _: self._pumps.pop(run_id, None))
-        return run_id
+        return run_id, copied
 
     async def _pump(self, lease: Lease, run_id: str, stream) -> None:
         try:
@@ -962,7 +968,10 @@ class ChatService:
         unattended: bool = False,
         file_spaces: list[dict] | None = None,
         permissions: list[str] | None = None,
+        message_id: str | None = None,
     ):
+        """`message_id` is the id the user's message gets in the thread (see run_events: a reload cuts the history
+        there while the turn runs)."""
         try:
             model_info = await user_models.info(user_id, model)
         except user_models.UserModelError as e:
@@ -1007,7 +1016,7 @@ class ChatService:
         config = _make_config(thread_id, user_id, thinking_effort, model, subagent_model,
                               web_search, unattended, model_info, file_spaces, permissions)
         async for chunk in self._run_graph(
-            {"messages": [HumanMessage(content=content)]}, config, graph
+            {"messages": [HumanMessage(content=content, id=message_id)]}, config, graph
         ):
             yield chunk
 

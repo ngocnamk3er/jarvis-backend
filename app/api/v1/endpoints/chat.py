@@ -1,5 +1,6 @@
 import logging
 import shlex
+import uuid
 from pathlib import PurePosixPath
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile
@@ -113,12 +114,14 @@ async def _locked(thread_id: str, model: str | None, subagent_model: str | None)
     return lease
 
 
-async def _start_message(request: ChatRequest, req: Request, user: CurrentUser) -> str:
+async def _start_message(request: ChatRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
     await _check_owns_thread(request.thread_id, user)
     _check_models_allowed(user, request.model, request.subagent_model)
     access = await _run_access(user)
     graph = req.app.state.graph
     lease = await _locked(request.thread_id, request.model, request.subagent_model)
+    message_id = f"turn-{uuid.uuid4().hex}"
+    turn = {"message_id": message_id, "content": request.content}
     return await chat_service.start(lease, request.thread_id, chat_service.stream(
         request.thread_id,
         request.content,
@@ -130,10 +133,11 @@ async def _start_message(request: ChatRequest, req: Request, user: CurrentUser) 
         request.web_search,
         request.unattended,
         **access,
-    ))
+        message_id=message_id,
+    ), turn=turn)
 
 
-async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser) -> str:
+async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
     conv = await _check_owns_thread(request.thread_id, user)
     model, subagent_model = _resume_models(request, conv)
     _check_models_allowed(user, model, subagent_model)
@@ -149,10 +153,10 @@ async def _start_resume(request: ResumeRequest, req: Request, user: CurrentUser)
         subagent_model,
         request.web_search,
         **access,
-    ))
+    ), resume=True)
 
 
-async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, user: CurrentUser) -> str:
+async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, user: CurrentUser) -> tuple[str, int]:
     conv = await _check_owns_thread(request.thread_id, user)
     model, subagent_model = _resume_models(request, conv)
     _check_models_allowed(user, model, subagent_model)
@@ -168,7 +172,13 @@ async def _start_resume_clarify(request: ClarifyResumeRequest, req: Request, use
         subagent_model,
         request.web_search,
         **access,
-    ))
+    ), resume=True)
+
+
+def _started(thread_id: str, run_id: str, copied: int) -> dict:
+    """The answer of the POST /runs endpoints. `after` is what to pass to GET /stream/{thread_id}: a resumed run starts
+    with the earlier part of its turn (run_events.continuation), which the client that resumed it already shows."""
+    return {"thread_id": thread_id, "run_id": run_id, "after": run_events.event_id(run_id, copied)}
 
 
 @router.post("/stream")
@@ -177,7 +187,7 @@ async def chat_stream(
 ):
     """Send a message and stream the turn in this response. The turn goes on if this response is cut; GET
     /stream/{thread_id} follows it again."""
-    return _watch(await _start_message(request, req, user), with_id=False)
+    return _watch(*await _start_message(request, req, user), with_id=False)
 
 
 @router.post("/resume")
@@ -185,7 +195,7 @@ async def chat_resume(
     request: ResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     """Approve or reject the pending bash call(s) and stream the rest of the turn in this response."""
-    return _watch(await _start_resume(request, req, user), with_id=False)
+    return _watch(*await _start_resume(request, req, user), with_id=False)
 
 
 @router.post("/runs", status_code=202)
@@ -193,7 +203,7 @@ async def chat_run(
     request: ChatRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     """Send a message. The turn runs in the background; follow it with GET /stream/{thread_id}."""
-    return {"thread_id": request.thread_id, "run_id": await _start_message(request, req, user)}
+    return _started(request.thread_id, *await _start_message(request, req, user))
 
 
 @router.post("/runs/resume", status_code=202)
@@ -201,7 +211,7 @@ async def chat_run_resume(
     request: ResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     """Approve or reject the pending bash call(s); follow the rest of the turn with GET /stream/{thread_id}."""
-    return {"thread_id": request.thread_id, "run_id": await _start_resume(request, req, user)}
+    return _started(request.thread_id, *await _start_resume(request, req, user))
 
 
 @router.post("/runs/resume_clarify", status_code=202)
@@ -209,7 +219,7 @@ async def chat_run_resume_clarify(
     request: ClarifyResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     """Answer the agent's clarifying question; follow the rest of the turn with GET /stream/{thread_id}."""
-    return {"thread_id": request.thread_id, "run_id": await _start_resume_clarify(request, req, user)}
+    return _started(request.thread_id, *await _start_resume_clarify(request, req, user))
 
 
 @router.get("/stream/{thread_id}")
@@ -344,7 +354,7 @@ async def chat_resume_clarify(
     request: ClarifyResumeRequest, req: Request, user: CurrentUser = Depends(require(rbac.Perm.CHAT))
 ):
     """Answer the agent's clarifying question and stream the rest of the turn in this response."""
-    return _watch(await _start_resume_clarify(request, req, user), with_id=False)
+    return _watch(*await _start_resume_clarify(request, req, user), with_id=False)
 
 
 @router.post("/feedback")

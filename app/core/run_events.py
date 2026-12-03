@@ -18,6 +18,7 @@ Where the events are kept:
   |---|---|---|
   | `jarvis:run:{run_id}` | Stream | The run's events (field `d`), entry id `<n>-0` for event n; the last entry has field `end` |
   | `jarvis:run:{run_id}:alive` | String | The instance running it; expires ALIVE_TTL_S after the last renewal |
+  | `jarvis:run:{run_id}:turn` | String | JSON: the user message the run's turn started with (see below) |
   | `jarvis:run:thread:{thread_id}` | String | The id of the conversation's newest run |
 
   The owner renews `alive` and the expiries every BEAT_S while the run goes, so a crashed owner's run is seen as gone
@@ -27,6 +28,16 @@ Where the events are kept:
 Each event has an id, `<run_id>:<n>` with n counting from 1, sent as the SSE `id:` field. A reader that lost its
 connection asks again with the last id it saw and gets what came after it; an id of another run means "from the start
 of this one".
+
+A reloaded page draws a running turn from its events alone, so a run's log holds its whole turn:
+
+* The run records the turn's user message (`turn`: its message id and its text). The page shows the conversation
+  without that turn (conversation_service.get_messages cuts the history there), then the user message, then the answer
+  replayed from the log.
+* A turn can take several runs: one per bash approval or clarifying answer. A resumed run's log starts with the events
+  of the run it continues (without the request that paused it, and with a `resumed` event in its place), so it too
+  holds the turn from its first word. The client that sent the resume already shows that part and reads from after it
+  (`open` returns how many events were copied).
 """
 
 from __future__ import annotations
@@ -61,8 +72,33 @@ def alive_key(run_id: str) -> str:
     return f"jarvis:run:{run_id}:alive"
 
 
+def turn_key(run_id: str) -> str:
+    return f"jarvis:run:{run_id}:turn"
+
+
 def thread_key(thread_id: str) -> str:
     return f"jarvis:run:thread:{thread_id}"
+
+
+# What ends a run that paused for the user (an approval or a clarifying question): left out when a resumed run copies it.
+_PAUSE_END = {"done", "hitl_request", "clarify_request"}
+RESUMED = json.dumps({"type": "resumed"})
+
+
+def continuation(events: list[str]) -> list[str]:
+    """The events a resumed run starts with: those of the run it continues, without what ended it (the request to the
+    user, `done`), and a `resumed` event marking where the new run takes over. Empty when there is nothing to copy."""
+    kept = list(events)
+    while kept and _type_of(kept[-1]) in _PAUSE_END:
+        kept.pop()
+    return [*kept, RESUMED] if kept else []
+
+
+def _type_of(payload: str) -> str | None:
+    try:
+        return json.loads(payload).get("type")
+    except (ValueError, AttributeError):
+        return None
 
 
 def event_id(run_id: str, n: int) -> str:
@@ -113,6 +149,7 @@ class _Run:
     done: bool = False
     ended_at: float = 0.0
     mirror: bool = False  # still copied to Redis
+    turn: dict | None = None  # {"message_id", "content"}: the user message the turn started with
     beat: asyncio.Task | None = None
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
 
@@ -176,10 +213,20 @@ class RunLog:
 
     # ---- the run's side ----------------------------------------------------------------------------------------------
 
-    async def open(self, thread_id: str) -> str:
-        """A new run of `thread_id` is starting in this process: its id, and it becomes the conversation's newest run."""
+    async def open(self, thread_id: str, turn: dict | None = None, resume: bool = False) -> tuple[str, int]:
+        """A new run of `thread_id` is starting in this process; it becomes the conversation's newest run.
+
+        `turn` is the user message a new turn starts with ({"message_id", "content"}). With `resume`, the run continues
+        the turn of the conversation's previous run: it takes that run's turn and starts with its events (see
+        `continuation`). Returns (run id, how many events were copied that way)."""
         self._forget_old()
-        run = _Run(run_id=uuid.uuid4().hex, thread_id=thread_id)
+        prefix: list[str] = []
+        if resume:
+            previous = await self.status(thread_id)
+            if previous and not previous["running"]:
+                turn = turn or previous.get("turn")
+                prefix = continuation(await self._events(previous["run_id"]) or [])
+        run = _Run(run_id=uuid.uuid4().hex, thread_id=thread_id, turn=turn)
         self._runs[run.run_id] = run
         self._newest[thread_id] = run.run_id
         r, _ = self._clients()
@@ -188,13 +235,34 @@ class RunLog:
                 ttl = self._ttl_running()
                 async with r.pipeline(transaction=False) as p:
                     p.set(alive_key(run.run_id), INSTANCE, ex=ALIVE_TTL_S)
+                    if turn:
+                        p.set(turn_key(run.run_id), json.dumps(turn), ex=ttl)
                     p.set(thread_key(thread_id), run.run_id, ex=ttl)
                     await p.execute()
                 run.mirror = True
                 run.beat = asyncio.ensure_future(self._beat(run))
             except Exception:  # noqa: BLE001 — the run is still followed from this process
                 self._warn("the run log")
-        return run.run_id
+        for payload in prefix:
+            await self.append(run.run_id, payload)
+        return run.run_id, len(prefix)
+
+    async def _events(self, run_id: str) -> list[str] | None:
+        """Every event of a run, from this process or Redis; None when they are not all there any more."""
+        local = self._runs.get(run_id)
+        if local is not None:
+            return list(local.events) if not local.dropped else None
+        r, _ = self._clients()
+        if r is None:
+            return None
+        try:
+            entries = await r.xrange(events_key(run_id))
+        except Exception:  # noqa: BLE001
+            self._warn("the run log")
+            return None
+        if not entries or entries[0][0] != "1-0":  # lapsed, or its oldest events were cut
+            return None
+        return [fields["d"] for _, fields in entries if "d" in fields]
 
     async def append(self, run_id: str, payload: str) -> None:
         """Add one event (its JSON) to the run."""
@@ -231,6 +299,7 @@ class RunLog:
                     p.xadd(events_key(run_id), {"end": "1"}, id=f"{run.count + 1}-0")
                     p.delete(alive_key(run_id))
                     p.expire(events_key(run_id), ttl)
+                    p.expire(turn_key(run_id), ttl)
                     p.expire(thread_key(run.thread_id), ttl)
                     await p.execute()
             except Exception:  # noqa: BLE001 — readers elsewhere see the run gone once `alive` lapses
@@ -246,6 +315,7 @@ class RunLog:
                 async with self._r.pipeline(transaction=False) as p:
                     p.set(alive_key(run.run_id), INSTANCE, ex=ALIVE_TTL_S)
                     p.expire(events_key(run.run_id), ttl)
+                    p.expire(turn_key(run.run_id), ttl)
                     p.expire(thread_key(run.thread_id), ttl)
                     await p.execute()
             except asyncio.CancelledError:
@@ -256,8 +326,8 @@ class RunLog:
     # ---- the reader's side -------------------------------------------------------------------------------------------
 
     async def status(self, thread_id: str) -> dict | None:
-        """The conversation's newest run, from any process: {"run_id", "running"}, or None when there is none (none
-        ever, or it ended more than RUN_LOG_TTL_SECONDS ago)."""
+        """The conversation's newest run, from any process: {"run_id", "running", "turn"}, or None when there is none
+        (none ever, or it ended more than RUN_LOG_TTL_SECONDS ago)."""
         self._forget_old()
         r, _ = self._clients()
         if r is not None:
@@ -266,14 +336,19 @@ class RunLog:
                 if run_id:
                     local = self._runs.get(run_id)
                     if local is not None:
-                        return {"run_id": run_id, "running": not local.done}
-                    return {"run_id": run_id, "running": bool(await r.exists(alive_key(run_id)))}
+                        return {"run_id": run_id, "running": not local.done, "turn": local.turn}
+                    async with r.pipeline(transaction=False) as p:
+                        p.exists(alive_key(run_id))
+                        p.get(turn_key(run_id))
+                        alive, turn = await p.execute()
+                    return {"run_id": run_id, "running": bool(alive), "turn": json.loads(turn) if turn else None}
             except Exception:  # noqa: BLE001 — what this process knows is still right for its own runs
                 self._warn("the run log")
         run_id = self._newest.get(thread_id)
         if run_id is None:
             return None
-        return {"run_id": run_id, "running": not self._runs[run_id].done}
+        run = self._runs[run_id]
+        return {"run_id": run_id, "running": not run.done, "turn": run.turn}
 
     async def read(self, run_id: str, after: int = 0, with_id: bool = True) -> AsyncIterator[str]:
         """SSE frames of the run's events after the first `after`, then each new one as it comes, until the run ends.
